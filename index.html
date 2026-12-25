@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>附近餐廳（OSM 版）</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<style>
+:root{color-scheme:light dark;--bg:#f3f7f5;--fg:#14261f;--card:#fff;--line:#c9d8d0;--accent:#0b6b4f}
+@media(prefers-color-scheme:dark){:root{--bg:#101a16;--fg:#e6f0eb;--card:#182520;--line:#31463d;--accent:#5fd0a8}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{display:flex;flex-direction:column;height:100dvh;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,"Noto Sans TC",sans-serif}
+#maps{height:45dvh;flex:none}
+#osm{height:100%}
+main{flex:1;overflow:auto;padding:12px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+input,select,button{font:inherit;padding:9px 12px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg)}
+input{flex:1;min-width:150px}
+button{cursor:pointer}
+#go{background:var(--accent);color:var(--bg);border-color:var(--accent);font-weight:700}
+#list{list-style:none;margin:0;padding:0}
+#list li{border-bottom:1px solid var(--line);padding:12px 4px;cursor:pointer}
+#list b{font-size:1.1rem}
+a{color:var(--accent)}
+[hidden]{display:none!important}
+@media(min-width:900px){#maps{height:58dvh}#list{display:grid;grid-template-columns:repeat(3,1fr);gap:0 20px}}
+</style>
+</head>
+<body>
+<div id="maps"><div id="osm"></div></div>
+<main>
+  <div class="row" id="pick">
+    <input id="q" placeholder="地點，例如：嘉義火車站" aria-label="地點">
+    <button id="find">搜尋地點</button>
+    <button id="me">我的位置</button>
+  </div>
+  <div class="row">
+    <select id="radius" aria-label="半徑"><option value="500">500 公尺</option><option value="1000" selected>1 公里</option><option value="3000">3 公里</option></select>
+    <button id="go">找餐廳</button>
+  </div>
+  <p id="msg" role="status">請點地圖、搜尋地點或使用目前位置，再按「找餐廳」。</p>
+  <ul id="list"></ul>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const say=t=>$('msg').textContent=t;
+let pos={lat:23.4791,lng:120.4411};
+
+const osm=L.map('osm').setView(pos,15);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}).addTo(osm);
+const pin=L.circleMarker(pos,{radius:10}).addTo(osm);
+function setPos(lat,lng){pos={lat,lng};pin.setLatLng(pos);osm.setView(pos,16)}
+osm.on('click',e=>{setPos(e.latlng.lat,e.latlng.lng);say('已選定地點。')});
+
+function locate(){
+  if(!navigator.geolocation)return say('此瀏覽器無法定位，請點地圖選擇。');
+  say('定位中…');
+  navigator.geolocation.getCurrentPosition(
+    p=>{setPos(p.coords.latitude,p.coords.longitude);say('已定位。')},
+    ()=>say('定位失敗。請允許位置權限，或點地圖選擇。'),{timeout:10000});
+}
+$('me').onclick=locate;
+
+async function findPlace(){
+  const q=$('q').value.trim(); if(!q)return;
+  try{
+    const r=await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&q='+encodeURIComponent(q));
+    const [hit]=await r.json();
+    if(!hit)return say('查無此地點，請換個關鍵字或點地圖。');
+    setPos(+hit.lat,+hit.lon); say('已移到：'+hit.display_name);
+  }catch{say('地點搜尋失敗，請稍後再試或點地圖。')}
+}
+$('find').onclick=findPlace;
+$('q').onkeydown=e=>{if(e.key==='Enter')findPlace()};
+
+function el(tag,text){const e=document.createElement(tag);e.textContent=text;return e}
+const layer=L.layerGroup().addTo(osm);
+
+$('go').onclick=async()=>{
+  $('go').disabled=true; say('搜尋中…');
+  const center={...pos}, radius=+$('radius').value;
+  try{
+    const query=`[out:json][timeout:25];nwr["amenity"~"^(restaurant|fast_food)$"]["name"](around:${radius},${center.lat},${center.lng});out center;`;
+    const r=await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:new URLSearchParams({data:query})});
+    if(!r.ok)throw new Error('伺服器忙碌或拒絕請求（'+r.status+'），請稍後再試');
+    const {elements}=await r.json();
+    const all=elements.map(e=>{
+      const lat=e.lat??e.center.lat, lng=e.lon??e.center.lon;
+      return {t:e.tags,lat,lng,d:osm.distance(center,[lat,lng])};
+    }).sort((a,b)=>a.d-b.d);
+    const found=all.slice(0,60);
+    layer.clearLayers();
+    $('list').replaceChildren(...found.map((x,i)=>{
+      const name=x.t['name:zh']||x.t.name;
+      const marker=L.circleMarker([x.lat,x.lng],{radius:7,color:'#c2410c'}).bindTooltip(`${i+1}. `+el('span',name).innerHTML).addTo(layer);
+      const li=document.createElement('li');
+      const link=el('a','在 Google 地圖查評分與評論');
+      link.href='https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(`${name} ${x.lat},${x.lng}`);
+      link.target='_blank'; link.rel='noopener'; link.onclick=e=>e.stopPropagation();
+      li.append(el('b',`${i+1}. ${name}`),
+        el('div',`直線距離 ${Math.round(x.d)} 公尺`+(x.t.cuisine?`，類型：${x.t.cuisine}`:'')),
+        el('div',x.t.opening_hours?'營業時間：'+x.t.opening_hours:''),link);
+      li.onclick=()=>{osm.setView([x.lat,x.lng],18);marker.openTooltip()};
+      return li;
+    }));
+    say(all.length?`找到 ${all.length} 家，顯示最近的 ${found.length} 家。資料來源：OpenStreetMap。`:'這個範圍沒有資料，請加大半徑或重選地點。');
+  }catch(e){say('搜尋失敗：'+e.message)}
+  finally{$('go').disabled=false}
+};
+locate();
+</script>
+</body>
+</html>
